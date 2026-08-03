@@ -855,17 +855,34 @@ function apiFetch(action, data, _retry) {
       var t = String(text || '').replace(/^\uFEFF/, '').trim();
       try { return JSON.parse(t); }
       catch (e) {
-        // [non-JSON guard] ได้ HTML = Google ส่งหน้า error กลับมา (redirect/echo ล้ม, timeout, โควตา)
-        //   ไม่ใช่ error จาก doPost หรือ processAction — จึง retry อีกครั้งเดียวก่อนยอมแพ้
+        // [non-JSON guard v2] ได้ HTML = คำขอตายกลางทางที่ชั้น Google ไม่ใช่ error จาก doPost
+        //   อาการที่เจอจริง: /exec รันเสร็จแล้วออก user_content_key มา แต่ดึงผลที่
+        //   script.googleusercontent.com ไม่ทัน → echo 404 (เกิดเป็นระยะ ไม่ใช่ทุกครั้ง)
         var isHtml = t.charAt(0) === '<';
-        if (isHtml && !_retry) {
-          return new Promise(function (rs) { setTimeout(rs, 1200); })
-                 .then(function () { return apiFetch(action, data, true); });
+        var n = Number(_retry) || 0;
+
+        // สำคัญ: retry ได้เฉพาะ action ที่อ่านอย่างเดียว
+        //   backend ไม่มี idempotency key — ถ้า processDeposit บันทึกสำเร็จแล้วแต่คำตอบหาย
+        //   ระหว่างทาง การยิงซ้ำจะได้รายการซ้อนสองใบ
+        var safe = /^(get|list|search|check|verify|preview|load|fetch|export)/i.test(action) ||
+                   action === 'login' || action === 'operatorTemplateGetFile';
+
+        // login ยิงซ้ำได้ครั้งเดียว: รหัสผิด + echo ล้ม จะถูกนับเป็นความพยายามล้มเหลว
+        //   หลายครั้งต่อการกดปุ่มครั้งเดียว (Utils.recordFailedAttempt) → ล็อก 15 นาทีเร็วเกินจริง
+        var maxRetry = (action === 'login') ? 1 : 2;
+        if (isHtml && safe && n < maxRetry) {
+          var wait = (n === 0) ? 900 : 2200;   // ถอยหลังเพิ่มเวลา เผื่อฝั่งนั้นเขียนผลช้า
+          console.warn('[apiFetch] echo ไม่พร้อม — ลองซ้ำครั้งที่ ' + (n + 1) + '/' + maxRetry, action);
+          return new Promise(function (rs) { setTimeout(rs, wait); })
+                 .then(function () { return apiFetch(action, data, n + 1); });
         }
-        console.error('[apiFetch] non-JSON response', action, t.slice(0, 500));
-        return { success: false, message: isHtml
-          ? 'เซิร์ฟเวอร์ไม่ตอบเป็น JSON (Google ส่งหน้า error กลับมา) — กดโหลดอีกครั้ง หรือตรวจ Executions ใน Apps Script'
-          : 'ตอบกลับไม่ใช่ JSON: ' + t.slice(0, 200) };
+
+        console.error('[apiFetch] non-JSON response', action, 'retry=' + n, t.slice(0, 500));
+        var msg;
+        if (!isHtml)     msg = 'ตอบกลับไม่ใช่ JSON: ' + t.slice(0, 200);
+        else if (safe)   msg = 'เชื่อมข้อมูลไม่สำเร็จ (ลองแล้ว ' + (n + 1) + ' ครั้ง) — กดอีกครั้งเพื่อลองใหม่';
+        else             msg = 'การเชื่อมต่อหลุดกลางคำสั่ง — รายการนี้อาจบันทึกสำเร็จแล้ว กรุณาตรวจสอบก่อนทำซ้ำ อย่ากดบันทึกซ้ำทันที';
+        return { success: false, message: msg };
       }
     });
 }
