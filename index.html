@@ -841,7 +841,7 @@
 // 🔧 วาง URL /exec ของคุณตรงนี้ (เส้นเดียวกับที่ใช้ทดสอบใน test.html)
 var API_URL = "https://script.google.com/macros/s/AKfycbwqRc4JpG67QQI5gURrzPhvkB-sFQ_ebsJaGRsC2_ayQxvGQnK8L022Slcq7zCgqMDrRg/exec";
 
-function apiFetch(action, data) {
+function apiFetch(action, data, _retry) {
   data = data || {};
   if (typeof APP !== 'undefined' && APP && APP.token && !data._token) data._token = APP.token;
   var body = Object.assign({ action: action }, data);
@@ -852,8 +852,21 @@ function apiFetch(action, data) {
     redirect: 'follow'
   }).then(function (res) { return res.text(); })
     .then(function (text) {
-      try { return JSON.parse(text); }
-      catch (e) { return { success: false, message: 'ตอบกลับไม่ใช่ JSON: ' + text.slice(0, 200) }; }
+      var t = String(text || '').replace(/^\uFEFF/, '').trim();
+      try { return JSON.parse(t); }
+      catch (e) {
+        // [non-JSON guard] ได้ HTML = Google ส่งหน้า error กลับมา (redirect/echo ล้ม, timeout, โควตา)
+        //   ไม่ใช่ error จาก doPost หรือ processAction — จึง retry อีกครั้งเดียวก่อนยอมแพ้
+        var isHtml = t.charAt(0) === '<';
+        if (isHtml && !_retry) {
+          return new Promise(function (rs) { setTimeout(rs, 1200); })
+                 .then(function () { return apiFetch(action, data, true); });
+        }
+        console.error('[apiFetch] non-JSON response', action, t.slice(0, 500));
+        return { success: false, message: isHtml
+          ? 'เซิร์ฟเวอร์ไม่ตอบเป็น JSON (Google ส่งหน้า error กลับมา) — กดโหลดอีกครั้ง หรือตรวจ Executions ใน Apps Script'
+          : 'ตอบกลับไม่ใช่ JSON: ' + t.slice(0, 200) };
+      }
     });
 }
 
@@ -4231,7 +4244,7 @@ async function resolveVoidReq(reqId, approve) {
 
 function loadAuditLogs() {
   callServer('getAuditLogs', { limit: 100 }, function(r) {
-    if (!r.success) { document.getElementById('auditLogList').innerHTML = '<div style="color:var(--danger);padding:16px">' + esc(r.message) + '</div>'; return; }
+    if (!r || !r.success) { document.getElementById('auditLogList').innerHTML = '<div style="color:var(--danger);padding:16px">' + esc((r && r.message) || 'โหลด Audit Logs ไม่สำเร็จ') + '</div>'; return; }
     _auditData = r.data || [];
     renderAuditLogs(_auditData);
   });
