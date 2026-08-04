@@ -981,6 +981,11 @@ function bootstrapApp() {
 
   apiFetch('getBootstrap', {}).then(function (r) {
     applyBootstrap(r);
+    // [v2.5.9] พิมพ์เวอร์ชันของ backend ที่ "deploy อยู่จริง" — ต่างจากโค้ดที่บันทึกไว้ในตัวแก้ไขได้
+    try {
+      var _v = (r && r.data && r.data.version) || (r && r.version) || '?';
+      console.log('[backend] เวอร์ชันที่ deploy อยู่ = ' + _v);
+    } catch (e) {}
     try {
       var keep = (r && r.data) ? r.data : r;
       if (keep && (keep.profile || keep.communityName)) {
@@ -1742,7 +1747,19 @@ function getRoleLabel(role) {
 // ROLE-BASED MENU
 // ═══════════════════════════════════════════════════════════════════════
 function buildMenu() {
+  // [PERF v2.5.9] ถ้า server แนบเมนูมากับคำตอบ login แล้ว ก็ไม่ต้องยิงถามอีกคำขอ
+  if (APP._menuPrefetched && Array.isArray(APP._menuPrefetched)) {
+    var pre = APP._menuPrefetched;
+    APP._menuPrefetched = null;          // ใช้ได้ครั้งเดียว รอบหน้าถามใหม่ให้ทันสิทธิ์ที่เปลี่ยน
+    _renderMenu_(pre);
+    return;
+  }
   callServer('getMyMenu', {}, function(r) {
+    _renderMenu_((r && r.success && r.data) ? r.data : []);
+  });
+}
+function _renderMenu_(data) {
+  (function(r) {
     var all = (r && r.success && r.data) ? r.data.slice() : [];
     APP.menuPages = {}; all.forEach(function(it) { if (it.page) APP.menuPages[it.page] = 1; });   // [v2.1] ใช้เช็คสิทธิ์ปุ่มลัด
     // [v2.1.3] ฟีเจอร์ noMenu (weight_report ฯลฯ) นับเป็นสิทธิ์ แต่ไม่ต้องมีไทล์บนหน้าแรก
@@ -1759,7 +1776,7 @@ function buildMenu() {
 
     // member: เปิดหน้า "บัญชี/ยอดของฉัน" ให้อัตโนมัติ
     if (APP.user && APP.user.role === 'member') showPage('myAccountPage');
-  });
+  })({ success: true, data: data });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2046,6 +2063,7 @@ function applyInitialData(d) {
   // [PERF v2.5.2] server แนบมาเท่าที่ได้ฟรี (ดู _cacheWarm_ ใน .gs)
   //   ครบ = ข้าม getInitialData ได้เลย · ไม่ครบ = ใช้ของที่ได้มาทาหน้าจอก่อน
   //   แล้วโหลดส่วนที่ขาดต่อ "หลัง" เข้าแอปแล้ว ผู้ใช้ไม่ต้องรอหน้าขาว
+  if (Array.isArray(d.menu)) APP._menuPrefetched = d.menu;   // [PERF v2.5.9] ตัดคำขอ getMyMenu
   APP._initPrefetched = !!(d.prices && d.zones && d.stats && d.scopeFilters);
   try { injectSearchFilters(); } catch (e) { console.error('injectSearchFilters', e); }
 }
