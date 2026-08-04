@@ -841,61 +841,102 @@
 // 🔧 วาง URL /exec ของคุณตรงนี้ (เส้นเดียวกับที่ใช้ทดสอบใน test.html)
 var API_URL = "https://script.google.com/macros/s/AKfycbwqRc4JpG67QQI5gURrzPhvkB-sFQ_ebsJaGRsC2_ayQxvGQnK8L022Slcq7zCgqMDrRg/exec";
 
-// [v2.5.2] รหัสประจำไซต์จาก deployment id ใน API_URL
-//   ทุกไซต์อยู่ origin เดียวกัน (wastebanktistr.github.io) → localStorage ใช้ร่วมกัน
-//   ต้องแยกคีย์ ไม่งั้นสำเนา bootstrap/session ของไซต์หนึ่งไปโผล่ที่อีกไซต์
-//   ประกาศไว้ตรงนี้ (ถัดจาก API_URL) เพราะ BOOT_KEY ด้านล่างเรียกใช้ก่อนจุดกลางไฟล์
-function _siteKey_() {
-  try {
-    var m = String(API_URL).match(/\/macros\/s\/([^\/]+)/);
-    return (m ? m[1] : 'default').slice(-12);
-  } catch (e) { return 'default'; }
-}
+// ════════════════════════════════════════════════════════════════════════
+// [v2.6.0 A-1] ⭐ ชั้นรับส่งข้อมูลที่ทนต่อการที่ Google ตอบเป็นหน้า HTML
+//   เดิม: ตอบอะไรมาก็ JSON.parse ตรง ๆ พังแล้วยัดเนื้อ HTML 200 ตัวอักษรใส่ข้อความ error
+//         ผู้ใช้จึงเห็น "ตอบกลับไม่ใช่ JSON: <!DOCTYPE html>..." ซึ่งไม่ได้บอกอะไรและไม่มีการลองใหม่
+//   ความจริงของอาการนี้: body ที่ได้คือหน้า error ของ Google Docs (meta description
+//   "เอกสารเวิร์ดโปรเซสเซอร์ งานนำเสนอ และสเปรดชีตผ่านเว็บ") = คำขอ "ไม่ได้ถึง doPost ของเราเลย"
+//   เพราะ doPost ของเราครอบ try/catch ไว้ทั้งก้อน ถ้าโค้ดเราพังจะได้ JSON {success:false} เสมอ
+//   → ต้องแก้ที่ต้นเหตุฝั่งเซิร์ฟเวอร์ (ดู F-1/C-1 ใน .gs) และฝั่งนี้ต้อง "ทนและบอกความจริง"
+//   กฎความปลอดภัยของเงิน: ลองใหม่ได้เฉพาะ action ที่อ่านข้อมูล — action ที่เขียน (ฝาก/ถอน/ขาย)
+//   ห้ามยิงซ้ำอัตโนมัติ เพราะรอบแรกอาจบันทึกสำเร็จแล้วแต่คำตอบหาย → จะกลายเป็นรายการซ้ำ
+// ════════════════════════════════════════════════════════════════════════
+var API_TIMEOUT_MS   = 60000;   // GAS งานหนัก (ส่งออกไฟล์) ใช้เวลาได้หลายสิบวินาที
+var API_MAX_RETRY    = 2;       // เฉพาะ action ที่อ่านข้อมูล
+var API_RETRY_DELAY  = [1200, 3500];
+var API_SAFE_RETRY   = /^(get|search|export|list|fetch|find|ping)/i;
+window.API_DIAG = { htmlErrors: 0, lastHtmlAt: 0, lastStatus: 0, lastAction: '', lastSnippet: '' };
 
-function apiFetch(action, data, _retry) {
-  data = data || {};
-  if (typeof APP !== 'undefined' && APP && APP.token && !data._token) data._token = APP.token;
-  var body = Object.assign({ action: action }, data);
-  return fetch(API_URL, {
+function _apiSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+function _apiPostOnce(body) {
+  var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function () { ctl.abort(); }, API_TIMEOUT_MS) : null;
+  var opt = {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify(body),
     redirect: 'follow'
-  }).then(function (res) { return res.text(); })
-    .then(function (text) {
-      var t = String(text || '').replace(/^\uFEFF/, '').trim();
-      try { return JSON.parse(t); }
-      catch (e) {
-        // [non-JSON guard v2] ได้ HTML = คำขอตายกลางทางที่ชั้น Google ไม่ใช่ error จาก doPost
-        //   อาการที่เจอจริง: /exec รันเสร็จแล้วออก user_content_key มา แต่ดึงผลที่
-        //   script.googleusercontent.com ไม่ทัน → echo 404 (เกิดเป็นระยะ ไม่ใช่ทุกครั้ง)
-        var isHtml = t.charAt(0) === '<';
-        var n = Number(_retry) || 0;
-
-        // สำคัญ: retry ได้เฉพาะ action ที่อ่านอย่างเดียว
-        //   backend ไม่มี idempotency key — ถ้า processDeposit บันทึกสำเร็จแล้วแต่คำตอบหาย
-        //   ระหว่างทาง การยิงซ้ำจะได้รายการซ้อนสองใบ
-        var safe = /^(get|list|search|check|verify|preview|load|fetch|export)/i.test(action) ||
-                   action === 'login' || action === 'operatorTemplateGetFile';
-
-        // login ยิงซ้ำได้ครั้งเดียว: รหัสผิด + echo ล้ม จะถูกนับเป็นความพยายามล้มเหลว
-        //   หลายครั้งต่อการกดปุ่มครั้งเดียว (Utils.recordFailedAttempt) → ล็อก 15 นาทีเร็วเกินจริง
-        var maxRetry = (action === 'login') ? 1 : 2;
-        if (isHtml && safe && n < maxRetry) {
-          var wait = (n === 0) ? 900 : 2200;   // ถอยหลังเพิ่มเวลา เผื่อฝั่งนั้นเขียนผลช้า
-          console.warn('[apiFetch] echo ไม่พร้อม — ลองซ้ำครั้งที่ ' + (n + 1) + '/' + maxRetry, action);
-          return new Promise(function (rs) { setTimeout(rs, wait); })
-                 .then(function () { return apiFetch(action, data, n + 1); });
-        }
-
-        console.error('[apiFetch] non-JSON response', action, 'retry=' + n, t.slice(0, 500));
-        var msg;
-        if (!isHtml)     msg = 'ตอบกลับไม่ใช่ JSON: ' + t.slice(0, 200);
-        else if (safe)   msg = 'เชื่อมข้อมูลไม่สำเร็จ (ลองแล้ว ' + (n + 1) + ' ครั้ง) — กดอีกครั้งเพื่อลองใหม่';
-        else             msg = 'การเชื่อมต่อหลุดกลางคำสั่ง — รายการนี้อาจบันทึกสำเร็จแล้ว กรุณาตรวจสอบก่อนทำซ้ำ อย่ากดบันทึกซ้ำทันที';
-        return { success: false, message: msg };
-      }
+  };
+  if (ctl) opt.signal = ctl.signal;
+  return fetch(API_URL, opt)
+    .then(function (res) {
+      return res.text().then(function (text) {
+        if (timer) clearTimeout(timer);
+        return { status: res.status, text: text };
+      });
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
     });
+}
+
+// ข้อความอธิบายสาเหตุจริง แยกกรณี "อ่าน" กับ "เขียน" ให้ชัด
+function _apiHtmlMessage(action, status) {
+  var isWrite = !API_SAFE_RETRY.test(action);
+  var base = 'เซิร์ฟเวอร์ Google ไม่ได้ส่งข้อมูลกลับ (HTTP ' + (status || '?') + ') — คำขอไม่ถึงสคริปต์';
+  var why  = ' · มักเกิดจากโควตาประมวลผลรายวันหมด หรือ Google ขัดข้องชั่วคราว';
+  var tail = isWrite
+    ? ' ⚠️ รายการนี้อาจถูกบันทึกไปแล้ว กรุณาตรวจประวัติ/ยอดคงเหลือก่อนทำซ้ำ'
+    : ' กรุณาลองใหม่อีกครั้ง';
+  return base + why + tail;
+}
+
+function apiFetch(action, data) {
+  data = data || {};
+  if (typeof APP !== 'undefined' && APP && APP.token && !data._token) data._token = APP.token;
+  var body = Object.assign({ action: action }, data);
+  var canRetry = API_SAFE_RETRY.test(String(action || ''));
+  var attempt = 0;
+
+  function run() {
+    return _apiPostOnce(body).then(function (r) {
+      var text = r.text || '';
+      // 1) JSON ปกติ — เส้นทางหลัก
+      if (text && text.charAt(0) !== '<') {
+        try { return JSON.parse(text); } catch (e) {}
+      }
+      // 2) ได้หน้า HTML / เนื้อหาเพี้ยน = คำขอไม่ถึงโค้ดเรา
+      window.API_DIAG.htmlErrors++;
+      window.API_DIAG.lastHtmlAt = Date.now();
+      window.API_DIAG.lastStatus = r.status;
+      window.API_DIAG.lastAction = action;
+      window.API_DIAG.lastSnippet = text.slice(0, 300);
+      try { console.error('[api] non-JSON response', action, r.status, text.slice(0, 300)); } catch (e) {}
+      if (canRetry && attempt < API_MAX_RETRY) {
+        return _apiSleep(API_RETRY_DELAY[attempt++] || 3500).then(run);
+      }
+      return { success: false, message: _apiHtmlMessage(action, r.status), transportError: true };
+    }, function (err) {
+      // 3) เน็ตหลุด / timeout / ถูก abort
+      var aborted = err && (err.name === 'AbortError');
+      try { console.error('[api] fetch error', action, err && (err.name + ': ' + err.message)); } catch (e) {}
+      if (canRetry && attempt < API_MAX_RETRY) {
+        return _apiSleep(API_RETRY_DELAY[attempt++] || 3500).then(run);
+      }
+      return {
+        success: false,
+        transportError: true,
+        message: aborted
+          ? ('คำขอใช้เวลานานเกิน ' + Math.round(API_TIMEOUT_MS / 1000) + ' วินาที — ' +
+             (canRetry ? 'ข้อมูลอาจมากเกินไป ลองแคบช่วงวันที่ลง' : 'กรุณาตรวจประวัติก่อนทำซ้ำ'))
+          : 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาตรวจสัญญาณอินเทอร์เน็ตแล้วลองใหม่'
+      };
+    });
+  }
+
+  return run();
 }
 
 var google = { script: { run: (function () {
@@ -966,33 +1007,8 @@ function groupExample() {
   if (m === 'office') return 'แผนก เช่น ฝ่ายบุคคล หรือ ฝ่ายบุคคล;ฝ่ายบัญชี';
   return 'โซน เช่น หมู่ที่ 1 หรือ หมู่ที่ 1;หมู่ที่ 2';
 }
-var BOOT_KEY = 'wbtistr_boot_' + _siteKey_();
 function bootstrapApp() {
-  // [PERF v2.5.1] ทาหน้าจอจากสำเนาครั้งก่อนทันที (ชื่อชุมชน/ป้ายกำกับ/ตัวเลือกฟอร์ม ~430 ตัวอักษร)
-  //   เดิมต้องรอ 2 hop ของ Apps Script + cold start ก่อน หน้า login จึงดู "ยังไม่พร้อม"
-  //   ทั้งที่กดใช้ได้แล้ว — และถ้าเน็ต/echo ล้ม หน้าก็ยังใช้งานได้ด้วยสำเนานี้
-  try {
-    var cached = localStorage.getItem(BOOT_KEY);
-    if (cached) {
-      var c = JSON.parse(cached);
-      if (c && c.__site === _siteKey_()) applyBootstrap(c.payload);   // ใช้เฉพาะสำเนาของไซต์นี้
-    }
-  } catch (e) {}
-
-  apiFetch('getBootstrap', {}).then(function (r) {
-    applyBootstrap(r);
-    // [v2.5.9] พิมพ์เวอร์ชันของ backend ที่ "deploy อยู่จริง" — ต่างจากโค้ดที่บันทึกไว้ในตัวแก้ไขได้
-    try {
-      var _v = (r && r.data && r.data.version) || (r && r.version) || '?';
-      console.log('[backend] เวอร์ชันที่ deploy อยู่ = ' + _v);
-    } catch (e) {}
-    try {
-      var keep = (r && r.data) ? r.data : r;
-      if (keep && (keep.profile || keep.communityName)) {
-        localStorage.setItem(BOOT_KEY, JSON.stringify({ __site: _siteKey_(), payload: r }));
-      }
-    } catch (e) {}
-  }).catch(function (e) { console.error('bootstrap failed', e); });
+  apiFetch('getBootstrap', {}).then(applyBootstrap).catch(function (e) { console.error('bootstrap failed', e); });
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrapApp);
 else bootstrapApp();
@@ -1052,30 +1068,6 @@ function callServer(action, data, callback) {
         logout();
         return;
       }
-
-      // [v2.5.5] server สงสัยว่าเป็นรายการซ้ำ → ถามยืนยันก่อนบันทึกเพิ่ม
-      //   เกิดจากเคส: บันทึกสำเร็จแล้วแต่คำตอบหายกลางทาง พนักงานจึงกดใหม่
-      //   จัดการที่นี่จุดเดียว ทุกหน้าที่ใช้ callServer จึงได้รับการป้องกันเหมือนกันหมด
-      if (result && result.duplicateSuspect && !data.confirmDuplicate) {
-        var _d = result.dup || {};
-        uiConfirm({
-          title: '⚠️ อาจเป็นรายการซ้ำ',
-          message: result.message || 'มีรายการเหมือนกันบันทึกไปเมื่อครู่นี้ ต้องการบันทึกเพิ่มอีกใบหรือไม่?',
-          okText: 'บันทึกเพิ่มอีกใบ',
-          cancelText: 'ไม่บันทึก (ตรวจก่อน)',
-          danger: true
-        }).then(function(ok) {
-          if (!ok) {
-            callback({ success: false, cancelled: true,
-                       message: 'ยกเลิกแล้ว ไม่ได้บันทึกซ้ำ — ตรวจประวัติของสมาชิกก่อนทำรายการใหม่' });
-            return;
-          }
-          data.confirmDuplicate = true;
-          callServer(action, data, callback);
-        });
-        return;
-      }
-
       callback(result);
     })
     .withFailureHandler(function(err) { callback({ success: false, message: err.message }); })
@@ -1613,7 +1605,7 @@ function showPage(pageId) {
 document.addEventListener('DOMContentLoaded', function() {
   if (!restoreSession()) {   // [SESSION PERSIST] ไม่มี session → เตรียมหน้า login
     try {                    // [LOGIN UX] จำ username ล่าสุด เติมให้อัตโนมัติ
-      var lastU = localStorage.getItem(LASTUSER_KEY);
+      var lastU = localStorage.getItem('wbtistr_last_user');
       if (lastU) {
         var uEl = document.getElementById('loginUsername');
         if (uEl) { uEl.value = lastU; var pEl = document.getElementById('loginPassword'); if (pEl) pEl.focus(); }
@@ -1632,21 +1624,12 @@ function enterApp(user, isFreshLogin) {
   document.getElementById('headerUserName').textContent = user.displayName;
   document.getElementById('headerUserRole').textContent = getRoleLabel(user.role);
   buildMenu();
-  if (user.role !== 'member' && !APP._initPrefetched) loadInitialData();   // [PERF v2.5.1]
+  if (user.role !== 'member') loadInitialData();
   if (isFreshLogin && user.forceChangePwd) { showChangePasswordModal(true); }
 }
 
 // [SESSION PERSIST] เก็บ/อ่าน/ล้าง session ใน localStorage
-// [v2.5.2 FIX] ทุกไซต์ (หนองบัวแดง/บ้านฉาง/NK5/...) ถูกเสิร์ฟจาก origin เดียวกัน
-//   คือ wastebanktistr.github.io → localStorage ถูกใช้ร่วมกันทั้งหมด
-//   ไม่แยกคีย์ = สำเนา bootstrap ของไซต์ A ไปโชว์ชื่อชุมชน/โหมดของไซต์ B
-//   (อันตรายที่สุดคือโหมด: ไซต์ชุมชนอาจโชว์ช่องชั้น/ห้องของโหมดโรงเรียน)
-//   จึงผูกคีย์กับรหัส deployment ใน API_URL
-var SESSION_KEY = 'wbtistr_session_' + _siteKey_();
-var LASTUSER_KEY = 'wbtistr_last_user_' + _siteKey_();
-
-// ล้างคีย์รุ่นเก่าที่ไม่ได้แยกไซต์ทิ้งครั้งเดียว (กันสับสนภายหลัง)
-try { ['wbtistr_session', 'wbtistr_boot', 'wbtistr_last_user'].forEach(function (k) { localStorage.removeItem(k); }); } catch (e) {}
+var SESSION_KEY = 'wbtistr_session';
 function saveSession() {
   try { localStorage.setItem(SESSION_KEY, JSON.stringify({ token: APP.token, user: APP.user })); } catch(e) {}
 }
@@ -1675,31 +1658,15 @@ function doLogin(btn) {
     btn.disabled = true; btn.textContent = '⏳ กำลังเข้าสู่ระบบ...';
     setTimeout(function() { btn.disabled = false; btn.textContent = '🔓 เข้าสู่ระบบ'; }, 30000);
 
-    var _t0 = Date.now();   // [v2.5.7] วัดเวลารวมฝั่งผู้ใช้ เทียบกับ _serverMs ที่ server ส่งมา
-
     // [FIX 3+4] เรียก doServerLogin ตรง — ไม่ผ่าน callServer/processAction
     google.script.run
       .withSuccessHandler(function(result) {
         btn.disabled = false; btn.textContent = '🔓 เข้าสู่ระบบ';
-
-        // [v2.5.7] แยกให้เห็นว่าเวลาหมดไปกับอะไร — เซิร์ฟเวอร์คิด หรือการเดินทางของข้อมูล
-        try {
-          var total = Date.now() - _t0;
-          var srv = (result && result._serverMs != null) ? result._serverMs : null;
-          var net = (srv != null) ? (total - srv) : null;
-          console.log('[login] รวมทั้งหมด ' + total + ' ms' +
-            (srv != null ? ' = เซิร์ฟเวอร์ ' + srv + ' ms + เดินทาง/cold start ' + net + ' ms' : '') +
-            (result && result._pwdRounds ? ' | แฮชรหัสผ่าน ' + result._pwdRounds + ' รอบ' : '') +
-            (net != null && net > srv ? '  ← เสียเวลาที่การเดินทางมากกว่าที่เซิร์ฟเวอร์' : ''));
-        } catch (e) {}
-
         if (result && result.success) {
           APP.user = result.user;
           APP.token = result.token;   // [SEC v1103] เก็บ session token
-          // [PERF v2.5.1] server แนบข้อมูลเริ่มต้นมาให้แล้ว → ไม่ต้องยิง getInitialData อีกรอบ
-          if (result.initialData) applyInitialData(result.initialData);
           saveSession();              // [SESSION PERSIST] เก็บลง localStorage
-          try { localStorage.setItem(LASTUSER_KEY, username); } catch(e) {}  // [LOGIN UX] จำ username
+          try { localStorage.setItem('wbtistr_last_user', username); } catch(e) {}  // [LOGIN UX] จำ username
           enterApp(result.user, true);
         } else {
           showToast((result && result.message) || 'เข้าสู่ระบบไม่สำเร็จ', 'error');
@@ -1747,19 +1714,7 @@ function getRoleLabel(role) {
 // ROLE-BASED MENU
 // ═══════════════════════════════════════════════════════════════════════
 function buildMenu() {
-  // [PERF v2.5.9] ถ้า server แนบเมนูมากับคำตอบ login แล้ว ก็ไม่ต้องยิงถามอีกคำขอ
-  if (APP._menuPrefetched && Array.isArray(APP._menuPrefetched)) {
-    var pre = APP._menuPrefetched;
-    APP._menuPrefetched = null;          // ใช้ได้ครั้งเดียว รอบหน้าถามใหม่ให้ทันสิทธิ์ที่เปลี่ยน
-    _renderMenu_(pre);
-    return;
-  }
   callServer('getMyMenu', {}, function(r) {
-    _renderMenu_((r && r.success && r.data) ? r.data : []);
-  });
-}
-function _renderMenu_(data) {
-  (function(r) {
     var all = (r && r.success && r.data) ? r.data.slice() : [];
     APP.menuPages = {}; all.forEach(function(it) { if (it.page) APP.menuPages[it.page] = 1; });   // [v2.1] ใช้เช็คสิทธิ์ปุ่มลัด
     // [v2.1.3] ฟีเจอร์ noMenu (weight_report ฯลฯ) นับเป็นสิทธิ์ แต่ไม่ต้องมีไทล์บนหน้าแรก
@@ -1776,7 +1731,7 @@ function _renderMenu_(data) {
 
     // member: เปิดหน้า "บัญชี/ยอดของฉัน" ให้อัตโนมัติ
     if (APP.user && APP.user.role === 'member') showPage('myAccountPage');
-  })({ success: true, data: data });
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2052,27 +2007,16 @@ function saveRolePerms(btn) {
 // ═══════════════════════════════════════════════════════════════════════
 // LOAD INITIAL DATA
 // ═══════════════════════════════════════════════════════════════════════
-// [PERF v2.5.1] แยกออกมาเพราะข้อมูลชุดนี้มาได้ 2 ทาง: แนบมากับคำตอบ login หรือยิงถามเอง
-function applyInitialData(d) {
-  d = d || {};
-  if (d.prices) APP.prices = d.prices;
-  if (d.stats)  APP.depositStats = d.stats;   // [DEPOSIT V2] สถิติเรียงการ์ดตามความถี่การใช้งาน
-  if (d.zones)  APP.zones = d.zones;
-  if (d.scopeFilters) APP.scopeFilters = d.scopeFilters;
-
-  // [PERF v2.5.2] server แนบมาเท่าที่ได้ฟรี (ดู _cacheWarm_ ใน .gs)
-  //   ครบ = ข้าม getInitialData ได้เลย · ไม่ครบ = ใช้ของที่ได้มาทาหน้าจอก่อน
-  //   แล้วโหลดส่วนที่ขาดต่อ "หลัง" เข้าแอปแล้ว ผู้ใช้ไม่ต้องรอหน้าขาว
-  if (Array.isArray(d.menu)) APP._menuPrefetched = d.menu;   // [PERF v2.5.9] ตัดคำขอ getMyMenu
-  APP._initPrefetched = !!(d.prices && d.zones && d.stats && d.scopeFilters);
-  try { injectSearchFilters(); } catch (e) { console.error('injectSearchFilters', e); }
-}
-
 function loadInitialData() {
   // [PERF] รวมเหลือ request เดียว — prices + zones + scopeFilters มาพร้อมกัน
   callServer('getInitialData', {}, function(r) {
     if (!r || !r.success) return;
-    applyInitialData(r.data);
+    var d = r.data || {};
+    if (d.prices) APP.prices = d.prices;
+    if (d.stats)  APP.depositStats = d.stats;   // [DEPOSIT V2] สถิติเรียงการ์ดตามความถี่การใช้งาน
+    if (d.zones)  APP.zones = d.zones;
+    APP.scopeFilters = d.scopeFilters || { scoped: false };
+    injectSearchFilters();
   });
 }
 
@@ -4369,7 +4313,7 @@ async function resolveVoidReq(reqId, approve) {
 
 function loadAuditLogs() {
   callServer('getAuditLogs', { limit: 100 }, function(r) {
-    if (!r || !r.success) { document.getElementById('auditLogList').innerHTML = '<div style="color:var(--danger);padding:16px">' + esc((r && r.message) || 'โหลด Audit Logs ไม่สำเร็จ') + '</div>'; return; }
+    if (!r.success) { document.getElementById('auditLogList').innerHTML = '<div style="color:var(--danger);padding:16px">' + esc(r.message) + '</div>'; return; }
     _auditData = r.data || [];
     renderAuditLogs(_auditData);
   });
