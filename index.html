@@ -1670,10 +1670,24 @@ function doLogin(btn) {
     btn.disabled = true; btn.textContent = '⏳ กำลังเข้าสู่ระบบ...';
     setTimeout(function() { btn.disabled = false; btn.textContent = '🔓 เข้าสู่ระบบ'; }, 30000);
 
+    var _t0 = Date.now();   // [v2.5.7] วัดเวลารวมฝั่งผู้ใช้ เทียบกับ _serverMs ที่ server ส่งมา
+
     // [FIX 3+4] เรียก doServerLogin ตรง — ไม่ผ่าน callServer/processAction
     google.script.run
       .withSuccessHandler(function(result) {
         btn.disabled = false; btn.textContent = '🔓 เข้าสู่ระบบ';
+
+        // [v2.5.7] แยกให้เห็นว่าเวลาหมดไปกับอะไร — เซิร์ฟเวอร์คิด หรือการเดินทางของข้อมูล
+        try {
+          var total = Date.now() - _t0;
+          var srv = (result && result._serverMs != null) ? result._serverMs : null;
+          var net = (srv != null) ? (total - srv) : null;
+          console.log('[login] รวมทั้งหมด ' + total + ' ms' +
+            (srv != null ? ' = เซิร์ฟเวอร์ ' + srv + ' ms + เดินทาง/cold start ' + net + ' ms' : '') +
+            (result && result._pwdRounds ? ' | แฮชรหัสผ่าน ' + result._pwdRounds + ' รอบ' : '') +
+            (net != null && net > srv ? '  ← เสียเวลาที่การเดินทางมากกว่าที่เซิร์ฟเวอร์' : ''));
+        } catch (e) {}
+
         if (result && result.success) {
           APP.user = result.user;
           APP.token = result.token;   // [SEC v1103] เก็บ session token
