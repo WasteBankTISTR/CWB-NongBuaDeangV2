@@ -840,6 +840,11 @@
 
 // 🔧 วาง URL /exec ของคุณตรงนี้ (เส้นเดียวกับที่ใช้ทดสอบใน test.html)
 var API_URL = "https://script.google.com/macros/s/AKfycbwqRc4JpG67QQI5gURrzPhvkB-sFQ_ebsJaGRsC2_ayQxvGQnK8L022Slcq7zCgqMDrRg/exec";
+// [v2.6.11 H-1] ทุกไซต์ (CWB-*) อยู่บน origin เดียวกันคือ wastebanktistr.github.io → localStorage แชร์กันหมด
+//   คีย์คงที่ทำให้ session/username ข้ามไซต์ทับกัน (ล็อกอินไซต์ A แล้วเปิดไซต์ B ได้ token ผิดตัว → เด้งวน)
+//   แยกคีย์ด้วยรหัส deployment ท้าย API_URL — regression จาก rollback v2.4.2 (fix เดิมอยู่ใน v2.5.x)
+var DEPLOY_NS = (function(){ try { var m = API_URL.match(/\/s\/([^\/]+)\//); return m ? m[1].slice(-10) : 'na'; } catch(e){ return 'na'; } })();
+var LAST_USER_KEY = 'wbtistr_last_user_' + DEPLOY_NS;
 
 // ════════════════════════════════════════════════════════════════════════
 // [v2.6.0 A-1] ⭐ ชั้นรับส่งข้อมูลที่ทนต่อการที่ Google ตอบเป็นหน้า HTML
@@ -1223,6 +1228,9 @@ function dsRender(d) {
     return;
   }
   var gw = esc(d.groupWord || 'ชั้น'), nw = esc(d.noWord || (PROFILE.enableClassNo ? 'เลขที่' : 'เลขสมาชิก'));
+  // [v2.6.12 M-2] ไม่มีสิทธิ์ view_value → backend mask ช่องเงินเป็น null ทุกช่อง (สัญญาณเดียวกับหน้าอื่น v2.2.x)
+  //   → ซ่อนคอลัมน์ราคา/เงินทั้งคอลัมน์ เหลือ ชนิด + น้ำหนัก · เดิม (v||0) แปลง null เป็น "฿0.00" ชวนเข้าใจผิดว่าเงินหาย
+  var _hideVal = !!(d.grand && d.grand.amount === null);
   var html = '';
   d.classes.forEach(function(C) {
     html += '<div style="border:1px solid #e5e7eb;border-radius:13px;overflow:hidden;margin-bottom:14px">';
@@ -1233,6 +1241,11 @@ function dsRender(d) {
       html += '<table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:5px">';
       M.items.forEach(function(it) {
         var _u = depUnitOf(it.wasteType), _priceCell, _qtyCell;
+        if (_hideVal) {   // [v2.6.12 M-2] แถว 2 คอลัมน์: ชนิด + น้ำหนัก (จำนวนหน่วยคำนวณจาก amount/price ที่ถูก mask ไม่ได้)
+          _qtyCell = (it.weight || 0).toFixed(2) + ' กก.';
+          html += '<tr><td style="padding:3px 0">' + esc(it.wasteType) + '</td><td style="text-align:right;width:118px">' + _qtyCell + '</td></tr>';
+          return;
+        }
         if (_u !== 'กก.' && it.price) {
           var _q = Math.round((it.amount || 0) / it.price * 100) / 100;
           _priceCell = (it.price === null) ? '' : (((parseFloat(it.price) || 0) > 0) ? ('฿' + (it.price || 0) + '/' + esc(_u)) : '❤️ บริจาค');   // [v2.1.4 / v2.2.1]
@@ -1244,13 +1257,13 @@ function dsRender(d) {
         html += '<tr><td style="padding:3px 0">' + esc(it.wasteType) + '</td><td style="text-align:right;color:#6b7280;white-space:nowrap">' + _priceCell + '</td><td style="text-align:right;width:118px">' + _qtyCell + '</td><td style="text-align:right;width:84px;font-weight:bold">฿' + (it.amount || 0).toFixed(2) + '</td></tr>';
       });
       html += '</table>';
-      html += '<div style="display:flex;justify-content:flex-end;gap:16px;font-size:13px;margin-top:5px;color:#15803d;font-weight:bold;border-top:1px dashed #e5e7eb;padding-top:5px"><span>รวม ' + (M.weight || 0).toFixed(2) + ' กก.</span><span>฿' + (M.amount || 0).toFixed(2) + '</span></div>';
+      html += '<div style="display:flex;justify-content:flex-end;gap:16px;font-size:13px;margin-top:5px;color:#15803d;font-weight:bold;border-top:1px dashed #e5e7eb;padding-top:5px"><span>รวม ' + (M.weight || 0).toFixed(2) + ' กก.</span>' + (_hideVal ? '' : '<span>฿' + (M.amount || 0).toFixed(2) + '</span>') + '</div>';
       html += '</div>';
     });
-    html += '<div style="display:flex;justify-content:space-between;background:#f0fdf4;padding:10px 14px;font-weight:bold;color:#15803d;border-top:2px solid #bbf7d0"><span>รวม' + gw + ' ' + esc(C.label) + '</span><span style="display:flex;gap:18px"><span>' + (C.weight || 0).toFixed(2) + ' กก.</span><span>฿' + (C.amount || 0).toFixed(2) + '</span></span></div>';
+    html += '<div style="display:flex;justify-content:space-between;background:#f0fdf4;padding:10px 14px;font-weight:bold;color:#15803d;border-top:2px solid #bbf7d0"><span>รวม' + gw + ' ' + esc(C.label) + '</span><span style="display:flex;gap:18px"><span>' + (C.weight || 0).toFixed(2) + ' กก.</span>' + (_hideVal ? '' : '<span>฿' + (C.amount || 0).toFixed(2) + '</span>') + '</span></div>';
     html += '</div>';
   });
-  html += '<div style="background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;border-radius:13px;padding:14px 16px;display:flex;justify-content:space-between;align-items:center"><div>รวมทั้งหมด<div style="font-size:12px;opacity:.85">' + d.grand.members + ' คน · ' + d.grand.items + ' รายการ</div></div><div style="text-align:right"><div style="font-size:20px;font-weight:bold">฿' + (d.grand.amount || 0).toFixed(2) + '</div><div style="font-size:13px;opacity:.9">' + (d.grand.weight || 0).toFixed(2) + ' กก.</div></div></div>';
+  html += '<div style="background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;border-radius:13px;padding:14px 16px;display:flex;justify-content:space-between;align-items:center"><div>รวมทั้งหมด<div style="font-size:12px;opacity:.85">' + d.grand.members + ' คน · ' + d.grand.items + ' รายการ</div></div><div style="text-align:right">' + (_hideVal ? '<div style="font-size:20px;font-weight:bold">' + (d.grand.weight || 0).toFixed(2) + ' กก.</div>' : '<div style="font-size:20px;font-weight:bold">฿' + (d.grand.amount || 0).toFixed(2) + '</div><div style="font-size:13px;opacity:.9">' + (d.grand.weight || 0).toFixed(2) + ' กก.</div>') + '</div></div>';
   document.getElementById('dsContent').innerHTML = html;
 }
 function dsToggleCal() {
@@ -1476,6 +1489,8 @@ function wsRender(d) {
     return;
   }
   var gw = esc(d.groupWord || 'ชั้น'), nw = esc(d.noWord || (PROFILE.enableClassNo ? 'เลขที่' : 'เลขสมาชิก'));
+  // [v2.6.12 M-2] สัญญาณเดียวกับ dsRender: เงินถูก mask → ซ่อนคอลัมน์เงิน เหลือ เวลา+หมายเหตุ และยอดรวมเป็นจำนวนรายการ
+  var _hideVal = !!(d.grand && d.grand.amount === null);
   var html = '';
   d.classes.forEach(function(C) {
     html += '<div style="border:1px solid #e5e7eb;border-radius:13px;overflow:hidden;margin-bottom:14px">';
@@ -1485,16 +1500,16 @@ function wsRender(d) {
       html += '<div style="display:flex;justify-content:space-between"><span style="font-weight:bold">' + esc(M.fullName) + '</span><span style="font-size:12px;color:#6b7280">' + nw + ' ' + esc(M.classNo || '-') + '</span></div>';
       html += '<table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:5px">';
       M.items.forEach(function(it) {
-        html += '<tr><td style="padding:3px 0;color:#6b7280;white-space:nowrap;width:52px">' + esc(it.time || '') + '</td><td style="padding:3px 6px">' + (esc(it.note || '') || '<span style="color:#cbd5e1">-</span>') + '</td><td style="text-align:right;width:96px;font-weight:bold;color:#dc2626">-฿' + (it.amount || 0).toFixed(2) + '</td></tr>';
+        html += '<tr><td style="padding:3px 0;color:#6b7280;white-space:nowrap;width:52px">' + esc(it.time || '') + '</td><td style="padding:3px 6px">' + (esc(it.note || '') || '<span style="color:#cbd5e1">-</span>') + '</td>' + (_hideVal ? '' : '<td style="text-align:right;width:96px;font-weight:bold;color:#dc2626">-฿' + (it.amount || 0).toFixed(2) + '</td>') + '</tr>';
       });
       html += '</table>';
-      html += '<div style="display:flex;justify-content:flex-end;font-size:13px;margin-top:5px;color:#b91c1c;font-weight:bold;border-top:1px dashed #e5e7eb;padding-top:5px"><span>รวม ฿' + (M.amount || 0).toFixed(2) + '</span></div>';
+      html += '<div style="display:flex;justify-content:flex-end;font-size:13px;margin-top:5px;color:#b91c1c;font-weight:bold;border-top:1px dashed #e5e7eb;padding-top:5px"><span>' + (_hideVal ? 'รวม ' + M.items.length + ' รายการ' : 'รวม ฿' + (M.amount || 0).toFixed(2)) + '</span></div>';
       html += '</div>';
     });
-    html += '<div style="display:flex;justify-content:space-between;background:#fef2f2;padding:10px 14px;font-weight:bold;color:#b91c1c;border-top:2px solid #fecaca"><span>รวม' + gw + ' ' + esc(C.label) + '</span><span>฿' + (C.amount || 0).toFixed(2) + '</span></div>';
+    html += '<div style="display:flex;justify-content:space-between;background:#fef2f2;padding:10px 14px;font-weight:bold;color:#b91c1c;border-top:2px solid #fecaca"><span>รวม' + gw + ' ' + esc(C.label) + '</span><span>' + (_hideVal ? (C.count + ' คน') : '฿' + (C.amount || 0).toFixed(2)) + '</span></div>';
     html += '</div>';
   });
-  html += '<div style="background:linear-gradient(135deg,#ef4444,#b91c1c);color:#fff;border-radius:13px;padding:14px 16px;display:flex;justify-content:space-between;align-items:center"><div>รวมทั้งหมด<div style="font-size:12px;opacity:.85">' + d.grand.members + ' คน · ' + d.grand.count + ' รายการ</div></div><div style="text-align:right"><div style="font-size:20px;font-weight:bold">฿' + (d.grand.amount || 0).toFixed(2) + '</div></div></div>';
+  html += '<div style="background:linear-gradient(135deg,#ef4444,#b91c1c);color:#fff;border-radius:13px;padding:14px 16px;display:flex;justify-content:space-between;align-items:center"><div>รวมทั้งหมด<div style="font-size:12px;opacity:.85">' + d.grand.members + ' คน · ' + d.grand.count + ' รายการ</div></div><div style="text-align:right"><div style="font-size:20px;font-weight:bold">' + (_hideVal ? (d.grand.count + ' รายการ') : '฿' + (d.grand.amount || 0).toFixed(2)) + '</div></div></div>';
   document.getElementById('wsContent').innerHTML = html;
 }
 function wsToggleCal() {
@@ -1605,7 +1620,11 @@ function showPage(pageId) {
 document.addEventListener('DOMContentLoaded', function() {
   if (!restoreSession()) {   // [SESSION PERSIST] ไม่มี session → เตรียมหน้า login
     try {                    // [LOGIN UX] จำ username ล่าสุด เติมให้อัตโนมัติ
-      var lastU = localStorage.getItem('wbtistr_last_user');
+      var lastU = localStorage.getItem(LAST_USER_KEY);
+      if (!lastU) {   // [v2.6.11 H-1] ย้ายจากคีย์เก่าที่ไม่แยกไซต์ (ครั้งเดียว)
+        lastU = localStorage.getItem('wbtistr_last_user');
+        if (lastU) { try { localStorage.setItem(LAST_USER_KEY, lastU); localStorage.removeItem('wbtistr_last_user'); } catch(e) {} }
+      }
       if (lastU) {
         var uEl = document.getElementById('loginUsername');
         if (uEl) { uEl.value = lastU; var pEl = document.getElementById('loginPassword'); if (pEl) pEl.focus(); }
@@ -1629,7 +1648,7 @@ function enterApp(user, isFreshLogin) {
 }
 
 // [SESSION PERSIST] เก็บ/อ่าน/ล้าง session ใน localStorage
-var SESSION_KEY = 'wbtistr_session';
+var SESSION_KEY = 'wbtistr_session_' + DEPLOY_NS;   // [v2.6.11 H-1] แยกตามไซต์
 function saveSession() {
   try { localStorage.setItem(SESSION_KEY, JSON.stringify({ token: APP.token, user: APP.user })); } catch(e) {}
 }
@@ -1639,6 +1658,10 @@ function clearSession() {
 function restoreSession() {
   try {
     var raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) {   // [v2.6.11 H-1] ย้าย session จากคีย์เก่าที่ไม่แยกไซต์ (ครั้งเดียว — ไซต์เดียวไม่ต้องล็อกอินใหม่)
+      raw = localStorage.getItem('wbtistr_session');
+      if (raw) { try { localStorage.setItem(SESSION_KEY, raw); localStorage.removeItem('wbtistr_session'); } catch(e) {} }
+    }
     if (!raw) return false;
     var s = JSON.parse(raw);
     if (!s || !s.token || !s.user) return false;
@@ -1666,7 +1689,7 @@ function doLogin(btn) {
           APP.user = result.user;
           APP.token = result.token;   // [SEC v1103] เก็บ session token
           saveSession();              // [SESSION PERSIST] เก็บลง localStorage
-          try { localStorage.setItem('wbtistr_last_user', username); } catch(e) {}  // [LOGIN UX] จำ username
+          try { localStorage.setItem(LAST_USER_KEY, username); } catch(e) {}  // [LOGIN UX] จำ username · [v2.6.11 H-1] แยกตามไซต์
           enterApp(result.user, true);
         } else {
           showToast((result && result.message) || 'เข้าสู่ระบบไม่สำเร็จ', 'error');
